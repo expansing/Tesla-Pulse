@@ -296,6 +296,11 @@ _BATTERY_CAPACITY_REVERSAL_STREAK_LIMIT = 2
 _BATTERY_CAPACITY_OUTLIER_DEVIATION_PCT = 35.0
 _BATTERY_CAPACITY_MAX_REJECTED = 12
 _BATTERY_CAPACITY_MODEL_VERSION = 3
+# Under load the brick spread grows from connection resistance, not from the
+# cells, so the balance score only follows a snapshot from a rested pack:
+# parked, not charging and below this current for at least this long.
+_BALANCE_REST_MAX_CURRENT_A = 5.0
+_BALANCE_REST_MIN_DURATION = timedelta(minutes=10)
 _BATTERY_HIGH_SOC_MIN_PERCENT = 95.0
 _BATTERY_HIGH_SOC_MAX_OBSERVATIONS = 12
 _BATTERY_HIGH_SOC_WARNING_DEVIATION_PCT = 10.0
@@ -392,6 +397,7 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._telemetry_receiver_diagnostics: dict[str, int] = {}
         self._telemetry_metadata: dict[str, dict[str, Any]] = {}
         self._telemetry_raw_signals: dict[str, dict[str, Any]] = {}
+        self._balance_rest_since: dict[str, datetime] = {}
         self._capability_valid_signals: dict[str, set[str]] = {}
         self._capability_frame_counts: dict[str, int] = {}
         self._signal_capabilities: dict[str, dict[str, dict[str, Any]]] = {}
@@ -2417,8 +2423,13 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         processed_fields: set[str] | None = None,
         raw_signals: dict[str, Any] | None = None,
         vehicle_capture_at: datetime | None = None,
+        fresh_brick_snapshot: bool = False,
     ) -> None:
-        """Publish and persist state sourced exclusively from telemetry."""
+        """Publish and persist state sourced exclusively from telemetry.
+
+        fresh_brick_snapshot: this record carried a complete brick-voltage
+        snapshot, so the balance score may follow it if the pack has rested.
+        """
         if received_fields is not None and processed_fields is not None:
             self.record_telemetry_update(
                 vin, received_fields, processed_fields, vehicle_capture_at
@@ -2428,7 +2439,12 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Apply the score and door composites without deriving telemetry-owned
         # brick imbalance from independently received extrema.
-        processed_response = self._process_vehicle_response(response)
+        pack_rested = self._update_balance_rest(
+            vin, response, vehicle_capture_at or datetime.now(timezone.utc)
+        )
+        processed_response = self._process_vehicle_response(
+            response, score_balance=fresh_brick_snapshot and pack_rested
+        )
         self._reconcile_command_states(vin, processed_response, processed_fields)
 
         updated_data = dict(self.data or self._empty_telemetry_data())
@@ -2599,12 +2615,35 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {"vehicle_state": {"ft": "Open"}}
         return {}
 
-    def _process_vehicle_response(self, response: dict[str, Any]) -> dict[str, Any]:
+    def _update_balance_rest(
+        self, vin: str, response: dict[str, Any], now: datetime
+    ) -> bool:
+        """Track how long the pack has rested; True once it is long enough."""
+        charge_state = response.get("charge_state") or {}
+        shift_state = (response.get("drive_state") or {}).get("shift_state")
+        pack_current = charge_state.get("pack_current")
+        resting = (
+            shift_state in (None, "P")
+            and charge_state.get("charging_state") not in ("Charging", "Starting")
+            and self._is_finite_number(pack_current)
+            and abs(pack_current) < _BALANCE_REST_MAX_CURRENT_A
+        )
+        if not resting:
+            self._balance_rest_since.pop(vin, None)
+            return False
+        rest_since = self._balance_rest_since.setdefault(vin, now)
+        return now - rest_since >= _BALANCE_REST_MIN_DURATION
+
+    def _process_vehicle_response(
+        self, response: dict[str, Any], score_balance: bool = False
+    ) -> dict[str, Any]:
         """Process vehicle response to compute derived fields."""
         # Create a copy to avoid modifying the original
         processed = dict(response)
-        
-        self._apply_charging_composites(processed, {}, set(), set())
+
+        self._apply_charging_composites(
+            processed, {}, set(), set(), score_balance=score_balance
+        )
 
         # Apply door state expansion for Fleet API responses
         # Fleet API may return composite DoorState that needs expansion
@@ -2618,9 +2657,15 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         last_signals: dict[str, Any],
         received_fields: set[str],
         processed_fields: set[str],
+        score_balance: bool = False,
     ) -> None:
-        """Update score from an existing valid brick imbalance and current SOC."""
+        """Update the score from a rested brick imbalance and the current SOC.
+
+        Without score_balance the previous score is kept unchanged.
+        """
         del last_signals, received_fields, processed_fields
+        if not score_balance:
+            return
         charge_state = response.setdefault("charge_state", {})
         imbalance = charge_state.get("brick_voltage_imbalance")
         soc = charge_state.get("battery_level")
@@ -2632,6 +2677,8 @@ class TeslaVehicleCommandCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             or not self._is_valid_soc(soc)
         ):
             return
+        # Whole millivolts: 20.0000003 mV must score as 20 mV.
+        imbalance = round(imbalance)
 
         if soc >= 90:
             if imbalance <= 10:
