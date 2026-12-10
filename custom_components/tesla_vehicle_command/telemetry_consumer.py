@@ -44,6 +44,7 @@ class TelemetryConsumer:
         self._task: asyncio.Task | None = None
         self._running = False
         self._last_signals_by_vin: dict[str, dict[str, Any]] = {}
+        self._fresh_brick_snapshot: dict[str, bool] = {}
         self._last_valid_pack_voltage: float | None = None
 
     async def async_start(self) -> None:
@@ -184,6 +185,7 @@ class TelemetryConsumer:
             processed_fields,
             self._last_signals_by_vin.get(vin) if actual_topic == "V" else None,
             self._parse_record_timestamp(data) if actual_topic == "V" else None,
+            fresh_brick_snapshot=self._fresh_brick_snapshot.pop(vin, False),
         )
 
     async def _process_vehicle_signals(
@@ -520,7 +522,7 @@ class TelemetryConsumer:
                 vin, charge_state.get("charging_state"), observed_at=record_time
             )
         )
-        self._apply_charging_composites(
+        self._fresh_brick_snapshot[vin] = self._apply_charging_composites(
             vin,
             response,
             last_signals,
@@ -649,8 +651,11 @@ class TelemetryConsumer:
         signals: dict[str, Any],
         received_fields: set[str],
         processed_fields: set[str],
-    ) -> None:
-        """Derive charge values delivered as AC/DC-specific telemetry fields."""
+    ) -> bool:
+        """Derive charge values delivered as AC/DC-specific telemetry fields.
+
+        Returns True when the record carried a complete, valid brick snapshot.
+        """
         charge_state = response["charge_state"]
         powers = [
             value
@@ -715,6 +720,8 @@ class TelemetryConsumer:
             charge_state["brick_voltage_imbalance"] = pair_imbalance
             charge_state["num_brick_voltage_max"] = brick_max_index
             charge_state["num_brick_voltage_min"] = brick_min_index
+            return True
+        return False
 
     @classmethod
     def _apply_door_state(

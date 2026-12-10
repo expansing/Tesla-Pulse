@@ -556,7 +556,7 @@ The **Battery Balance Score** adjusts its thresholds based on State of Charge (S
 | **50–89%** | ≤ 20 mV | ≤ 30 mV | ≤ 50 mV | > 50 mV |
 | **< 50%** | ≤ 40 mV | ≤ 80 mV | ≤ 120 mV | > 120 mV |
 
-This avoids false alarms at low SOC where the voltage curve steepens and small capacity differences produce larger voltage spreads. The score uses the last valid same-record imbalance and the most recent valid SOC.
+This avoids false alarms at low SOC where the voltage curve steepens and small capacity differences produce larger voltage spreads. The score uses the most recent valid SOC and a same-record imbalance rounded to whole millivolts. It only follows a snapshot taken while the pack is at rest: parked, not charging and below 5 A for at least 10 minutes (a car that slept parked counts as rested when it wakes). Under load the spread grows from connection resistance rather than from the cells, so readings while driving, charging or drawing current leave the score unchanged; the Brick Voltage Imbalance sensor still shows every reading.
 
 All battery health sensors are categorized as **Diagnostic** and appear under the vehicle device in **Settings > Devices & services**.
 
